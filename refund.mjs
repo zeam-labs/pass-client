@@ -1,4 +1,6 @@
-import { getAddress, decodeFunctionData, recoverTypedDataAddress } from 'viem'
+import { getAddress, decodeFunctionData, recoverTypedDataAddress, hashTypedData } from 'viem'
+import { verify, signedMessage } from './lms.mjs'
+import { SELF_SEND } from './lmspay.mjs'
 import { BATCH_SETTLEMENT_ADDRESS, BATCH_SETTLEMENT_DOMAIN, voucherTypes } from '@x402/evm'
 import { computeChannelId } from '@x402/evm/batch-settlement/client'
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -224,6 +226,7 @@ export async function gasPaymentProblem(a, { relayUrl = RELAY_URL, maxMicroUSD =
 }
 
 export async function passRefund({ url, channelId, signer, payer = signer, selfSend = false, relayUrl = RELAY_URL, maxMicroUSD = 0, budget = null, chainId = 0, fetchFn = fetch, relayFetchFn = fetchFn, now = Date.now, wait = sleep, tries = 6, log = () => {} }) {
+  if (selfSend && signer?.lms) return { op: 'refund_failed', code: 'self_send_refused', why: `Nothing was asked: ${SELF_SEND}` }
   const ask = (extra) => askPassRefund({ url, channelId, signer, extra, fetchFn, now })
   const first = selfSend ? { selfSend: true } : {}
   let a
@@ -266,6 +269,19 @@ export async function voucherSigner(ctx, channelId, chainId) {
     const at = await recoverTypedDataAddress({ domain: { ...BATCH_SETTLEMENT_DOMAIN, chainId, verifyingContract: getAddress(BATCH_SETTLEMENT_ADDRESS) }, types: voucherTypes, primaryType: 'Voucher', message: { channelId, maxClaimableAmount: BigInt(ctx.signedMaxClaimable) }, signature: ctx.signature })
     return at.toLowerCase()
   } catch { return null }
+}
+
+/**
+ * For an LMS account: whether a stored x402 voucher is one this account's key signed (true or false),
+ * or null when the record holds no voucher. The ECDSA recovery of `voucherSigner` has nothing to
+ * recover from an LMS signature, so the signature is verified against the account's public key.
+ */
+export function lmsVoucherOwned(ctx, channelId, chainId, account) {
+  if (!ctx?.signature || ctx.signedMaxClaimable === undefined || !account?.lms) return null
+  try {
+    const hash = hashTypedData({ domain: { ...BATCH_SETTLEMENT_DOMAIN, chainId, verifyingContract: getAddress(BATCH_SETTLEMENT_ADDRESS) }, types: voucherTypes, primaryType: 'Voucher', message: { channelId, maxClaimableAmount: BigInt(ctx.signedMaxClaimable) } })
+    return verify(account.lms.publicKey, signedMessage(chainId, account.address, hash), ctx.signature)
+  } catch { return false }
 }
 
 export async function channelOnChain(pub, channelId, blockNumber = null) {
@@ -320,6 +336,7 @@ export function signedRefundProblem(tx, { channelId, chainId }) {
 export async function sendSignedRefund({ answer, account, pub, wallet, storage, channelId, chainId = wallet?.chain?.id ?? pub?.chain?.id, log = () => {} }) {
   const tx = answer?.transaction
   if (answer?.op !== 'refund_signed' || !tx?.to || !tx?.data) return answer
+  if (account?.lms) return { ...answer, sent: false, why: `${answer.why ?? ''} Not sent from here: ${SELF_SEND}`.trim() }
   const problem = signedRefundProblem(tx, { channelId, chainId })
   if (problem) {
     const { transaction, ...rest } = answer

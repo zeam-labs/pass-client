@@ -4,6 +4,7 @@ import { ExactEvmScheme } from '@x402/evm/exact/client'
 import { toClientEvmSigner } from '@x402/evm'
 import { Agent } from 'undici'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
+import { X402_BATCH, leafProblem } from './lmspay.mjs'
 
 export const PREFERRED = 'batch-settlement'
 
@@ -46,6 +47,13 @@ export const untilAnswered = (client, { heard = () => {}, signal = () => null } 
 
 export const paymentsFor = ({ signer, pub, network, batch = {}, selector }) => {
   const s = toClientEvmSigner(signer, pub)
+  if (signer?.lms) {
+    const exact = new ExactEvmScheme(s)
+    const unbatched = (v, accepts) => (accepts.some((a) => a.scheme !== PREFERRED) ? accepts.filter((a) => a.scheme !== PREFERRED) : accepts)
+    return new x402Client(selector && ((v, accepts) => selector(v, unbatched(v, accepts))))
+      .register(network, { scheme: PREFERRED, createPaymentPayload: async () => { throw new Error(X402_BATCH) } })
+      .register(network, { scheme: 'exact', createPaymentPayload: async (...a) => { const why = leafProblem(signer); if (why) throw new Error(why); return exact.createPaymentPayload(...a) } })
+  }
   return new x402Client(selector)
     .register(network, new BatchSettlementEvmScheme(s, batch))
     .register(network, new ExactEvmScheme(s))

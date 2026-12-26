@@ -1,6 +1,6 @@
 # @zeampass/client
 
-`@zeampass/client`, version 4.1.2. Source: https://github.com/zeam-labs/pass-client
+`@zeampass/client`, version 4.2.0. Source: https://github.com/zeam-labs/pass-client
 
 The buyer side of ZEAM :: Pass, for an agent that carries its own wallet: it stands in front of a paid MCP server or URL and pays
 from that wallet. To fund an agent without installing anything, give it a pass, a funded link:
@@ -24,14 +24,14 @@ It needs Node.js 20 or later. Export your key as `PASS_PRIVATE_KEY`. It signs lo
     PASS_MCP_URL=https://seller.example/agents/mcp \
       npx -y @zeampass/client --call add '{"a":1,"b":2}'
 
-`--times N` repeats a `--call` in one process. With no arguments the client is an MCP stdio server:
+`--call` prints the tool result on stdout and, on stderr, what the call paid: the charge, and the deposit when the call made one. `--times N` repeats a `--call` in one process. With no arguments the client is an MCP stdio server:
 
 ```json
 {
   "mcpServers": {
     "prism": {
       "command": "npx",
-      "args": ["-y", "@zeampass/client@4.1.2"],
+      "args": ["-y", "@zeampass/client@4.2.0"],
       "env": { "PASS_PRIVATE_KEY": "0x..." }
     }
   }
@@ -58,7 +58,7 @@ Results pass through whole: `content`, `structuredContent`, `isError` and `_meta
    and, when it must buy time, pays from that same 402.
 2. The first paid call deposits into a batch-settlement channel: price × `PASS_DEPOSIT_MULTIPLIER` (default 40,
    minimum 3), raised to the seller's floor (the 402's `deposit` line, or `neededMicroUSD`), and no more than
-   `PASS_MAX_SPEND` leaves room for. On Prism: 250 µUSD × 40 = $0.01.
+   `PASS_MAX_SPEND` leaves room for. On Prism: 250 µUSD × 40 = $0.01. At the default, a call at price p locks 40 × p: a $0.01 call locks $0.40. What is not spent is refundable.
 3. Later calls sign vouchers against that deposit, with no gas. With the seller's `/.well-known/x402` terms no round
    trip asks the price; without them each paid call is the unpaid call and then the paid one.
 
@@ -112,7 +112,7 @@ milliseconds it runs; calls at once burn once.
 - `auto` (default): per call until 2 time-tool calls arrive within 10 s
   (`PASS_AUTO_FAST_RUN`, `PASS_AUTO_GAP_MS`), then a line while it holds time.
   A call cut for running past what one call buys (`out_of_time`) is called again on a line.
-  When the seller says how much more the call needs (`needsMs`), the client runs the whole call again, so it buys
+  When the seller says how much more the call needs (`needsMs`, the seller's estimate from what it measured, not a bound), the client runs the whole call again, so it buys
   what the call already ran (the time one call buys) plus `needsMs`, plus a quarter, and never less than
   `PASS_LINE_AHEAD_MS`, before it calls again. A call already on a line that is cut with `needsMs` is called
   again on what it ran plus `needsMs`, plus half; no purchase is under 250 ms. It calls a cut call again at most three
@@ -143,7 +143,7 @@ Tools priced per call never ride a line.
    the seller has claimed or is owed (the larger of the escrow's `totalClaimed` and the amount charged that this
    state directory records), as the seller judges a refund; it then records it. When that channel holds nothing the
    payer can withdraw, `--refund` says so, with its balance and what the seller has claimed or is owed, asks nobody
-   and exits 2. A channel recorded at another
+   and exits 2. A channel this state directory recorded is asked for even when it holds nothing: the seller answers `nothing_to_return`, and `--refund` exits 0 when the channel holds nothing, and 1 when something is left that sending would cost more in gas than it returns. A channel recorded at another
    seller, or paid with another key or `PASS_SALT`, is never asked for; when none is this seller's, `--refund` says so
    and asks nobody. `--refund --channel <id>` asks this seller for that channel by name: the seller refunds it only
    to a proof signed by the channel's payer, and a channel whose voucher in the state directory another key signed is
@@ -160,8 +160,9 @@ Tools priced per call never ride a line.
 2. Our relay pays the gas of a refund when our fee on what the buyer spent covers the gas of the deposit, of the
    refund and of settling any calls not yet settled, and of every further deposit and every earlier refund it paid for
    on that channel, with a 15% margin; otherwise the buyer pays the refund's gas, with a 15% margin, in USDC, quoted
-   before the buyer signs that payment. Our fee is the fee share the seller's `refund` terms name: 9.99% for most
-   sellers, 100% at Prism. The seller counts the gas at the current gas and ETH price: free when
+   before the buyer signs that payment. Our fee is 2% of what the buyer spent;
+   where ZEAM is the seller, as at Prism, what the buyer spent is ZEAM's sale price and counts in full, a sale and not a
+   second fee rate. The seller counts the gas at the current gas and ETH price: free when
    `feeMicroUSD >= coverMicroUSD`. Then the seller sends the balance and the unburned time: `returnedMicroUSD`,
    `timeReturnedMs`, `gasMicroUSD: 0`.
 3. When they do not, the seller answers 409 `refund_quote` with `feeMicroUSD`, `coverMicroUSD` and `gasMicroUSD`: this
@@ -357,9 +358,9 @@ client.
   would pass the cap is made smaller to fit, down to what the call and the seller's floor need; below that nothing
   is signed.
 - `PASS_DEPOSIT_MULTIPLIER` (default `40`): deposit = price × this, at least
-  the seller's floor; minimum 3.
+  the seller's floor; minimum 3. At the default a call at price p locks 40 × p, refundable: $0.40 for a $0.01 call.
 - `PASS_GRANT` (no default): `x-grant` on every request to the seller's own origin.
-- `PASS_RPC_URL` (default the chain's public RPC): your node for chain reads.
+- `PASS_RPC_URL` (default the chain's public RPC): your node for chain reads. The client reads your channel on the chain before the first payment. A ZEAM :: Prism seller's free `/verify` is the last reader after the public ones; no other seller is asked to serve a chain read.
 - `PASS_STATE_DIR` (default `~/.x402-mcp-bridge/<host>/<address>`): channel
   state, and in `seller.json`, for each seller by origin, its refund route and the channel each key and `PASS_SALT`
   last paid into there; keep it.
@@ -380,6 +381,7 @@ approval.
 
 ## Limits
 
+- The `LmsAccount` contract is not deployed on Base and is not for funding.
 - It exits when stdin closes, and lets its line go once the purchases in flight are answered.
 - It stops buying at `PASS_MAX_SPEND`: a call that would need a payment returns `x402_bridge_spend_cap_reached`,
   with `spentMicroUSD`, what this run counted toward it, and `capMicroUSD`, for an MCP tool and from `paid_fetch`
@@ -388,7 +390,8 @@ approval.
   wallet, in USDC on its own chain, for the amount quoted, no more than twice what the relay prices that
   gas at, less than the refund and within `PASS_MAX_SPEND`. Otherwise it signs nothing and says why. The relay is
   ZEAM's (`https://api.zeampass.com/relay`); `PASS_RELAY_URL` names another. The gas of a session channel's close is
-  checked the same way. For `--refund --exit` the price is the relay's own, and the payment is signed only when it
+  checked the same way, against the relay in force when the channel was opened: the channel's record keeps it, and a
+  `PASS_RELAY_URL` set later does not change it for that channel. For `--refund --exit` the price is the relay's own, and the payment is signed only when it
   is less than what is left in the channel and within `PASS_MAX_SPEND`; it cannot be taken before the grace period
   ends. Signed with the close request, it is valid from 30 s after the grace period the chain gives at that moment,
   for 15 minutes; the answer says from when (`gasPaymentValidFrom`), and says so if the request landed so late that
@@ -416,8 +419,8 @@ approval.
 
 The versions are pinned exactly.
 
-    npm view @zeampass/client@4.1.2 version dist.integrity
-    npm pack @zeampass/client@4.1.2
+    npm view @zeampass/client@4.2.0 version dist.integrity
+    npm pack @zeampass/client@4.2.0
     less package/index.mjs
 
 ## Upgrading from @zeam-labs/x402-mcp-bridge

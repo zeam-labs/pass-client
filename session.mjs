@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { parseChallenges, requestOf, tokenDomain, echoOf, credentialHeader, credentialHeaderName, receiptOf } from './mpp.mjs'
 import { queue, PAYMENT_ONLY } from './client.mjs'
 import { RELAY_URL, gasPaymentProblem, gasWeiOf } from './refund.mjs'
+import { leafProblem, SELF_SEND } from './lmspay.mjs'
 
 export const SESSION_ESCROWS = Object.freeze({})
 export const MCP_CREDENTIAL = 'org.paymentauth/credential'
@@ -263,9 +264,10 @@ export function mcpTransport({ callTool, name, args = {}, network }) {
   }
 }
 
-export function makeSessions({ signer, pub, network, trust, mode = 'auto', budget = { allows: () => true, spend: () => {} }, depositMultiplier = 40, baseSalt = null, relayUrl = RELAY_URL, relayFetch = fetch, split = null, maxMicroUSD = 0, log = () => {}, now = Date.now, sleep = pause } = {}) {
+export function makeSessions({ signer, voucherSigner = null, pub, network, trust, mode = 'auto', budget = { allows: () => true, spend: () => {} }, depositMultiplier = 40, baseSalt = null, relayUrl = RELAY_URL, relayFetch = fetch, split = null, maxMicroUSD = 0, log = () => {}, now = Date.now, sleep = pause } = {}) {
   const chainId = Number(String(network).split(':')[1])
   const payer = getAddress(signer.address)
+  const sealer = voucherSigner ? getAddress(voucherSigner.address) : zeroAddress
   const multiplier = BigInt(Math.max(1, Math.trunc(Number(depositMultiplier)) || 1))
   const seats = new Map()
   const seatFor = (dir) => {
@@ -349,11 +351,24 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
     return rose
   }
 
+  const voucherBy = (r) => {
+    const as = r.authorizedSigner ?? zeroAddress
+    if (same(as, zeroAddress)) return signer
+    if (voucherSigner && same(as, sealer)) return voucherSigner
+    throw new SessionRefusal('session_state_refused', `Nothing was signed: channel ${r.channelId} was opened with ${as} as its voucher signer, and this client ${voucherSigner ? `has voucher account ${sealer}` : 'has no voucher account (PASS_VOUCHER_ACCOUNT)'}. --refund --exit leaves it with the payer's signature alone.`)
+  }
+  const spare = (need = 1) => {
+    for (const [a, n] of [[signer, need], ...(voucherSigner ? [[voucherSigner, 1]] : [])]) {
+      const why = leafProblem(a, { log, need: n })
+      if (why) throw new SessionRefusal('lms_out_of_leaves', why)
+    }
+  }
   const voucher = async (seat, r, cumulative, price = 0n) => {
     const why = voucherProblem(r, cumulative, price)
     if (why) throw new SessionRefusal('session_voucher_refused', `Nothing was signed: ${why}.`)
+    const by = voucherBy(r)
     if (BigInt(cumulative) > BigInt(r.signed)) { r.signed = String(cumulative); seat.store.put(r) }
-    return signer.signTypedData({ domain: voucherDomain(r.escrow, chainId), types: VOUCHER_TYPES, primaryType: 'Voucher', message: { channelId: r.channelId, cumulativeAmount: BigInt(cumulative) } })
+    return by.signTypedData({ domain: voucherDomain(r.escrow, chainId), types: VOUCHER_TYPES, primaryType: 'Voucher', message: { channelId: r.channelId, cumulativeAmount: BigInt(cumulative) } })
   }
 
   const authorize = async (r, value, nonce) => {
@@ -479,7 +494,7 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
       grace = Number(await read(offer.escrow, escrowAbi, 'CLOSE_GRACE_PERIOD'))
     } catch (e) { throw new SessionRefusal('session_escrow_unread', `Nothing was signed: the escrow ${offer.escrow} could not be read (${said(e)}).`) }
     if (!same(token, offer.currency)) throw new SessionRefusal('session_escrow_refused', `Nothing was signed: the escrow ${offer.escrow} holds ${token}, and the challenge asks for ${offer.currency}.`)
-    const config = { payer, payee: offer.recipient, token: offer.currency, authorizedSigner: zeroAddress, escrow: offer.escrow, chainId }
+    const config = { payer, payee: offer.recipient, token: offer.currency, authorizedSigner: sealer, escrow: offer.escrow, chainId }
     let n = seat.store.all().filter((r) => same(r.escrow, offer.escrow) && same(r.payee, offer.recipient) && same(r.token, offer.currency) && same(r.payer, payer)).length
     const proven = (await splitProven(facts.receiver, facts)) ?? (await splitProven(facts.receiver, split))
     let salt, channelId
@@ -504,6 +519,7 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
   const paying = async (seat, { origin, terms, resource, send, max, signal = null }, first) => {
     let offer = first
     if (!trust.of(offer.escrow)) throw new SessionRefusal('session_escrow_untrusted', `Nothing was signed: the escrow ${offer.escrow} is not one this client pays into. Pin it with PASS_SESSION_ESCROW.`)
+    spare()
     const price = offer.amount
     const isUsdc = USDC.has(offer.currency.toLowerCase())
     if (max !== null && price > max) throw new SessionRefusal('over_max', `quoted ${price} is more than maxAmount ${max}`)
@@ -538,6 +554,7 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
     }
     const key = randomUUID()
     let r = await chosen(seat, offer)
+    if (r && !same(r.authorizedSigner ?? zeroAddress, sealer)) once(`session: channel ${r.channelId} was opened with ${r.authorizedSigner ?? zeroAddress} as its voucher signer, not ${sealer === zeroAddress ? 'the payer' : sealer}; it keeps it, and its vouchers are signed that way`)
     if (r && !r.seller?.split && facts.split && facts.salt && !seat.asked.has(r.channelId) && (!r.seller?.receiver || !facts.receiver || same(r.seller.receiver, facts.receiver))) {
       seat.asked.add(r.channelId)
       const proven = await splitProven(r.seller?.receiver ?? facts.receiver, facts)
@@ -565,11 +582,12 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
           payload = held
           log(`session: the deposit of ${amount} to open channel ${r.channelId} is pending${r.pending.transaction ? ` in transaction ${r.pending.transaction}` : ''}: sending the same authorization again, and signing no other`)
         } else {
-          const a = await authorize(r, amount, openNonce({ from: payer, payee: r.payee, token: r.token, salt: r.salt }))
+          spare(voucherBy(r) === signer ? 2 : 1)
+          const a = await authorize(r, amount, openNonce({ from: payer, payee: r.payee, token: r.token, salt: r.salt, authorizedSigner: r.authorizedSigner ?? zeroAddress }))
           r.pending = { kind: 'open', amount: String(amount), validBefore: a.validBefore }
           seat.store.put(r)
           log(`session: signed a deposit of ${amount} of ${r.token} to open channel ${r.channelId} at escrow ${r.escrow} for ${origin}; state in ${seat.store.at}; what is unspent comes back with --refund`)
-          payload = { action: 'open', type: 'authorization', channelId: r.channelId, authorization: a.authorization, signature: a.signature, cumulativeAmount: String(price), voucherSignature: await voucher(seat, r, price, price), salt: r.salt }
+          payload = { action: 'open', type: 'authorization', channelId: r.channelId, authorization: a.authorization, signature: a.signature, cumulativeAmount: String(price), voucherSignature: await voucher(seat, r, price, price), salt: r.salt, ...(same(r.authorizedSigner ?? zeroAddress, zeroAddress) ? {} : { authorizedSigner: r.authorizedSigner }) }
         }
         if (!seat.seen.has(r.channelId)) { seat.seen.add(r.channelId); seat.counted.set(r.channelId, 0n) }
         if (more > 0n) { deposited(seat, r, more); signedHere.deposit += more }
@@ -593,6 +611,7 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
             add = [sized(seat, offer, 'topUp'), short].reduce((a, b) => (a > b ? a : b))
             within(add, 'top-up')
             const salt = `0x${randomBytes(32).toString('hex')}`
+            spare(voucherBy(r) === signer ? 2 : 1)
             const a = await authorize(r, add, topUpNonce({ channelId: r.channelId, additionalDeposit: add, from: payer, salt }))
             top = { action: 'topUp', type: 'authorization', channelId: r.channelId, salt, authorization: a.authorization, signature: a.signature, additionalDeposit: String(add) }
             r.pending = { kind: 'topUp', amount: String(add), validBefore: a.validBefore, base: r.deposit, payload: top }
@@ -729,7 +748,7 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
             offered = told.answer.offers.find((o) => sameTerms(o, offer) && !expired(o)) ?? offered
             continue
           }
-          return { op: 'session_close_failed', channelId, code: GAS_PAYMENT_PENDING, gasMicroUSD: Number(live.gas), until: new Date(Number(live.until) * 1000).toISOString(), why: `The seller asked for the close's gas again (${String(q.detail ?? '').slice(0, 200)}), and ${pendingWhy(live)}. --refund --self-send leaves at this key's own gas.` }
+          return { op: 'session_close_failed', channelId, code: GAS_PAYMENT_PENDING, gasMicroUSD: Number(live.gas), until: new Date(Number(live.until) * 1000).toISOString(), why: `The seller asked for the close's gas again (${String(q.detail ?? '').slice(0, 1000)}), and ${pendingWhy(live)}. --refund --self-send leaves at this key's own gas.` }
         }
         c = await chainOf(r)
         const left = c.deposit - (cumulative > c.settled ? cumulative : c.settled)
@@ -790,6 +809,7 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
       let held = null
       let paying = null
       let gasPaid = 0n
+      if (selfSend && signer.lms) return { op: 'session_exit_failed', channelId, code: 'self_send_refused', why: `Nothing was sent: ${SELF_SEND}` }
       if (selfSend) {
         if (!wallet) return { op: 'session_exit_failed', channelId, code: 'no_wallet', why: 'sending from this key needs a wallet client' }
         const data = encodeFunctionData({ abi: escrowAbi, functionName: leg, args: [r.channelId] })
@@ -831,7 +851,7 @@ export function makeSessions({ signer, pub, network, trust, mode = 'auto', budge
           hash = j?.results?.[0]?.hash
           if (!hash && (j?.results?.[0]?.code ?? j?.code) === GAS_PAYMENT_NEEDED && usdc(r)) {
             let quote
-            const refusal = String(j?.results?.find((x) => x?.error)?.error ?? j?.error ?? '').slice(0, 200)
+            const refusal = String(j?.results?.find((x) => x?.error)?.error ?? j?.error ?? '').slice(0, 1000)
             if (freeOnly) return { op: 'session_exit_waiting', channelId, code: GAS_PAYMENT_NEEDED, readyAt: readyAt(c.closeRequestedAt), secondsLeft: 0, why: `a close request is on chain and its grace period has passed, and the relay sends the withdrawal only with its gas paid (${refusal}). Nothing was signed for it, and no close was sent to the seller: --refund --exit pays that gas in USDC out of what returns, --refund --self-send sends withdraw from this key at its own gas.` }
             const live = await livePayment(r, at)
             if (live) return { op: 'session_exit_failed', channelId, code: GAS_PAYMENT_PENDING, gasMicroUSD: Number(live.gas), until: new Date(Number(live.until) * 1000).toISOString(), why: `the relay did not send ${EXIT[leg].relayed} (${refusal}), and ${pendingWhy(live)}. --refund --self-send sends ${leg} from this key at its own gas.` }

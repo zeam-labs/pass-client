@@ -8,6 +8,7 @@ import { refundUrlOf, rememberRefundUrl, rememberPayingChannel, withGrant } from
 import { withAgent } from './agent.mjs'
 import { parseChallenges, evmCharges, payCharge, credentialHeader, credentialHeaderName, receiptOf } from './mpp.mjs'
 import { sessionOffers, httpTransport } from './session.mjs'
+import { X402_BATCH, leafProblem } from './lmspay.mjs'
 
 const USDC = new Set([
   '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
@@ -217,7 +218,8 @@ export function makeFetchTool({ signer, pub, network, grant = null, seller = nul
     catch (e) { unreadable = String(e?.message ?? e) }
     if (required === null && !challenges.length) return text({ status: 402, paid: false, error: 'unreadable_terms', message: unreadable, body: firstBody }, true)
     const exact = (required?.accepts ?? []).filter((a) => a.scheme === 'exact' && a.network === network)
-    const batch = stateFor ? (required?.accepts ?? []).filter((a) => a.scheme === PREFERRED && a.network === network) : []
+    const batchRows = stateFor ? (required?.accepts ?? []).filter((a) => a.scheme === PREFERRED && a.network === network) : []
+    const batch = signer?.lms ? [] : batchRows
     const offered = challenges.map((c) => ({ method: c.method, intent: c.intent, realm: c.realm, ...(c.expires ? { expires: c.expires } : {}) }))
     const terms = { status: 402, paid: false, ...(required ? { accepts: required.accepts } : {}), ...(offered.length ? { mpp: offered } : {}), ...(typeof firstBody === 'object' && firstBody?.realm ? { realm: firstBody.realm } : {}) }
     if (args.pay === false) return text(terms)
@@ -229,6 +231,7 @@ export function makeFetchTool({ signer, pub, network, grant = null, seller = nul
     }
     if (!exact.length && charges.length) return charge(charges.slice().sort((a, b) => (a.amount < b.amount ? -1 : 1))[0], terms, args, send, url)
     if (!exact.length && batch.length) return channel(selectorFor(asset)(required.x402Version, batch), required, terms, args, send, url, firstBody)
+    if (!exact.length && batchRows.length && !batch.length) return text({ ...terms, error: 'lms_x402_refused', message: `this seller offers x402 batch-settlement, and ${X402_BATCH}` }, true)
     if (!exact.length) return text({ ...terms, error: 'no_payable_terms', message: `nothing quoted under the exact or batch-settlement scheme, or as an MPP EVM charge taking an EIP-3009 authorization, on ${network}` }, true)
 
     const pick = exact.slice().sort((a, b) => (BigInt(a.amount) < BigInt(b.amount) ? -1 : 1))[0]
@@ -238,6 +241,8 @@ export function makeFetchTool({ signer, pub, network, grant = null, seller = nul
     if (amount > 0n && !isUsdc && args.maxAmount === undefined) return text({ ...terms, error: 'max_required', message: `the quote is in ${pick.asset}, not USDC, so the spend cap cannot value it; pass maxAmount to pay it` }, true)
     if (amount > 0n && isUsdc && !budget.allows(Number(amount))) return text({ ...terms, error: 'x402_bridge_spend_cap_reached', message: 'this payment would pass PASS_MAX_SPEND' }, true)
 
+    const spent = leafProblem(signer)
+    if (spent) return text({ ...terms, error: 'could_not_sign', message: spent }, true)
     let payHeaders
     try { payHeaders = http402.encodePaymentSignatureHeader(await http402.createPaymentPayload({ ...required, accepts: [pick] })) }
     catch (e) { return text({ ...terms, error: 'could_not_sign', message: String(e?.message ?? e) }, true) }

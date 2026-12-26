@@ -1,4 +1,5 @@
 import { keccak256, toHex, getAddress, parseAbi } from 'viem'
+import { leafProblem } from './lmspay.mjs'
 
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 const UINT = /^(0|[1-9]\d*)$/
@@ -87,6 +88,8 @@ export const echoOf = (challenge) => {
 export const challengeHash = (challenge) => keccak256(toHex(JSON.stringify([challenge.id, challenge.realm])))
 
 export async function payCharge({ signer, pub, offer }) {
+  const spent = leafProblem(signer)
+  if (spent) throw new Error(spent)
   const { challenge, request, currency, recipient, chainId } = offer
   const from = getAddress(signer.address)
   const now = Math.floor(Date.now() / 1000)

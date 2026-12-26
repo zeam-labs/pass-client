@@ -11,12 +11,13 @@ import { toClientEvmSigner } from '@x402/evm'
 import { FileClientChannelStorage } from '@x402/evm/batch-settlement/client/file-storage'
 import { computeChannelId, buildChannelConfig } from '@x402/evm/batch-settlement/client'
 import { privateKeyToAccount } from 'viem/accounts'
-import { createPublicClient, createWalletClient, http, fallback, keccak256, toHex, getAddress } from 'viem'
-import { passRefund, rebaseChannel, sendSignedRefund, refundUrlBeside, refundUrlInTerms, readSeller, rememberRefundUrl, rememberPayingChannel, channelsElsewhere, sellerOf, hearingMcp, withGrant, channelOnChain, voucherSigner, withdrawable } from './refund.mjs'
+import { createPublicClient, createWalletClient, http, fallback, keccak256, toHex, getAddress, isAddress, encodeFunctionData, parseAbi } from 'viem'
+import { passRefund, rebaseChannel, sendSignedRefund, refundUrlBeside, refundUrlInTerms, readSeller, rememberRefundUrl, rememberPayingChannel, channelsElsewhere, sellerOf, hearingMcp, withGrant, channelOnChain, voucherSigner, lmsVoucherOwned, withdrawable } from './refund.mjs'
 import { LINE_META, PRICE_META, LINE_GONE, lineUrlOf, lineUrlBeside, timeOf, timeFromTerms, isTimeTag, bodyOf, codeOf, meterOf, timeTerms, buyFor, askedMicro, MIN_BUY_MS, openLine, lineOp, marginFor, slowestFor, keepAhead } from './line.mjs'
 import { FETCH_TOOL, isFetchTool, makeFetchTool } from './fetch.mjs'
 import { makeSessions, sessionTrust, splitHint, httpTransport, mcpTransport, SESSION_MODES } from './session.mjs'
-import { setting, nameInForce, TAG } from './env.mjs'
+import { setting, nameInForce, lmsSetting, verifyReader, TAG } from './env.mjs'
+import { lmsPlan, lmsNew, lmsDirOf, openAccount, HEIGHT_TYPES, PAYER_HEIGHT, SELF_SEND } from './lmspay.mjs'
 import * as chains from 'viem/chains'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
@@ -74,6 +75,17 @@ if (has('--help') || has('-h')) {
   process.exit(0)
 }
 
+if (has('--lms-new')) {
+  const given = flag('--lms-new')
+  const height = given === null || given === '' || given.startsWith('--') ? PAYER_HEIGHT : /^\d+$/.test(given) ? Number(given) : NaN
+  if (!(height in HEIGHT_TYPES)) {
+    process.stderr.write(`--lms-new takes a height of 5, 10, 15 or 20 (default ${PAYER_HEIGHT}); "${given}" is not one. Nothing was made.\n`)
+    process.exit(2)
+  }
+  process.stdout.write(lmsNew({ height, lmsDir: lmsDirOf() }))
+  process.exit(0)
+}
+
 const keyProblem = (k) => {
   if (/^0x[0-9a-fA-F]{64}$/.test(k)) return null
   if (/\.\.\.|…|[<>]/.test(k)) return 'it is the placeholder from an example, not a key'
@@ -83,7 +95,12 @@ const keyProblem = (k) => {
   return 'it is not 0x followed by 64 hex digits'
 }
 const KEY_PROBLEM = KEY ? keyProblem(KEY) : null
-const KEYLESS = !KEY || KEY_PROBLEM !== null
+let LMS = null
+try { LMS = lmsPlan(process.env, { key: KEY, keyName: KEY_NAME, cardPayer: setting('PAYER_ADDRESS') }) } catch (e) {
+  log(`${e.message} Nothing was called.`)
+  process.exit(1)
+}
+const KEYLESS = !LMS && (!KEY || KEY_PROBLEM !== null)
 const NEEDS_KEY = has('--refund') || (has('--call') && isFetchTool(flag('--call')))
 if (KEY_PROBLEM && (has('--call') || has('--refund'))) {
   log(`${KEY_NAME} is set and is not a key: ${KEY_PROBLEM}. Nothing was called.`)
@@ -97,23 +114,71 @@ if (KEYLESS && NEEDS_KEY) {
 }
 if (KEY_PROBLEM) log(`${KEY_NAME} is set and is not a key: ${KEY_PROBLEM}. Running as if there were none.`)
 if (KEYLESS) log('no key: serving the catalog and the free tools; a paid call returns the quote, which says what a key needs')
-const account = KEYLESS ? null : privateKeyToAccount(KEY)
+const keyAccount = KEYLESS || LMS ? null : privateKeyToAccount(KEY)
 const chainId = Number(String(NETWORK).split(':')[1])
 const chain = Object.values(chains).find((c) => c?.id === chainId)
 if (!chain) { log(`unknown network ${NETWORK}`); process.exit(1) }
 
 const stateDir = KEYLESS ? mkdtempSync(join(tmpdir(), 'pass-client-keyless-')) : setting('STATE_DIR') ??
-  join(homedir(), '.x402-mcp-bridge', new URL(UPSTREAM).host, account.address.toLowerCase())
+  join(homedir(), '.x402-mcp-bridge', new URL(UPSTREAM).host, (LMS ? LMS.payer.address : keyAccount.address).toLowerCase())
 mkdirSync(stateDir, { recursive: true })
+let account = keyAccount
+let voucherAccount = null
+if (LMS) {
+  try {
+    account = openAccount(LMS.payer, { lmsDir: lmsDirOf(), chainId, log })
+    voucherAccount = LMS.voucher ? openAccount(LMS.voucher, { lmsDir: lmsDirOf(), chainId, log }) : null
+  } catch (e) { log(`the LMS key could not be opened: ${e.message} Nothing was called.`); process.exit(1) }
+  log(`paying as the LMS account ${account.address}${voucherAccount ? `, its session vouchers signed by ${voucherAccount.address}` : ''} (experimental): MPP sessions and charges, and x402 exact; no x402 batch-settlement, and no transaction is sent from it`)
+}
 
 const readers = [
   ...(setting('RPC_URL') ? [setting('RPC_URL')] : []),
   ...(chain.rpcUrls?.default?.http ?? []),
-  new URL('/verify', UPSTREAM).toString(),
+  ...verifyReader(UPSTREAM),
 ]
 const pub = createPublicClient({ chain, transport: fallback(readers.map(u => http(u))) })
 log(`chain reads: ${readers.map(u => new URL(u).host).join(' -> ')}` +
   (setting('RPC_URL') ? '' : '  (set PASS_RPC_URL to put your own node first)'))
+
+// An LMS key signs for the account that holds its root. A wrong address, or the payer's and the
+// voucher's swapped, would spend leaves on signatures no contract accepts: stop before the first.
+if (LMS) {
+  for (const [a, name] of [[account, 'PASS_ACCOUNT'], [voucherAccount, 'PASS_VOUCHER_ACCOUNT']]) {
+    if (!a) continue
+    const held = await pub.readContract({ address: a.address, abi: parseAbi(['function root() view returns (bytes32)']), functionName: 'root' }).catch(() => null)
+    if (held === null) log(`WARNING: the LMS key at ${a.address} (${name}) could not be read on ${NETWORK}: it is not deployed there, or the chain could not be reached. Its key is not checked against it.`)
+    else if (String(held).toLowerCase() !== a.lms.publicKey.root.toLowerCase()) { log(`${name} is ${a.address}, which holds the LMS key ${held}; the seed, identifier and height set for it make ${a.lms.publicKey.root}. This key does not speak for that account. Nothing was called and no leaf was spent.`); process.exit(1) }
+  }
+}
+
+if (has('--lms-withdraw')) {
+  const out = (o, code) => { process.stdout.write(`${JSON.stringify(o, null, 2)}\n`); process.exit(code) }
+  const no = (why) => out({ op: 'lms_withdraw_failed', why: `${why} Nothing was signed.` }, 1)
+  if (!LMS) no('--lms-withdraw moves the USDC of an LMS account, and PASS_ACCOUNT names none.')
+  const to = argv[argv.indexOf('--lms-withdraw') + 1]
+  const given = argv[argv.indexOf('--lms-withdraw') + 2]
+  if (!to || !isAddress(to, { strict: true })) no('--lms-withdraw takes the address the money goes to, and it is not one, or its capital letters do not match its checksum (a mistyped character).')
+  if (given !== undefined && !given.startsWith('--') && !/^[1-9]\d*$/.test(given)) no(`the amount is a whole number of the token's smallest unit; "${given}" is not.`)
+  const token = getAddress(WANT && isAddress(WANT, { strict: false }) ? WANT : chainId === 84532 ? '0x036CbD53842c5426634e7929541eC2318f3dCF7e' : '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
+  const accountAbi = parseAbi(['function root() view returns (bytes32)', 'function nonce() view returns (uint256)', 'function execute(uint256 deadline, address to, uint256 value, bytes data, bytes signature) returns (bytes)'])
+  const erc20 = parseAbi(['function balanceOf(address) view returns (uint256)', 'function transfer(address to, uint256 amount) returns (bool)'])
+  try {
+    const root = await pub.readContract({ address: account.address, abi: accountAbi, functionName: 'root' })
+    if (String(root).toLowerCase() !== account.lms.publicKey.root.toLowerCase()) no(`the account at ${account.address} holds the LMS key ${root}, and PASS_LMS_SEED and PASS_LMS_ID make ${account.lms.publicKey.root}: this key does not speak for it.`)
+    const [nonce, held, at] = await Promise.all([pub.readContract({ address: account.address, abi: accountAbi, functionName: 'nonce' }), pub.readContract({ address: token, abi: erc20, functionName: 'balanceOf', args: [account.address] }), pub.getBlock().then((b) => Number(b.timestamp))])
+    const amount = given !== undefined && !given.startsWith('--') ? BigInt(given) : held
+    if (amount === 0n) no(`${account.address} holds none of ${token}.`)
+    if (amount > held) no(`${account.address} holds ${held} of ${token}, and ${amount} was asked for.`)
+    const data = encodeFunctionData({ abi: erc20, functionName: 'transfer', args: [getAddress(to), amount] })
+    const deadline = BigInt(at + 3600)
+    const signature = await account.signExecute({ nonce, deadline, to: token, value: 0n, dataHash: keccak256(data) })
+    const call = encodeFunctionData({ abi: accountAbi, functionName: 'execute', args: [deadline, token, 0n, data, signature] })
+    try { await pub.call({ to: account.address, data: call }) } catch (e) { out({ op: 'lms_withdraw_failed', why: `the signed call does not go through when simulated (${String(e?.shortMessage ?? e?.message ?? e).split('\n')[0].slice(0, 160)}). One leaf was spent; nothing was sent.` }, 1) }
+    log(`signed: ${account.address} sends ${amount} of ${token} to ${getAddress(to)}. Send the transaction below from any wallet that holds ETH on this chain, within the hour; the account takes it once. It cannot be taken back: until it is sent or the hour is over, anyone who holds it can send it, and signing another withdrawal does not cancel this one unless the other is sent first.`)
+    out({ op: 'lms_withdraw_signed', account: account.address, token, to: getAddress(to), amount: String(amount), nonce: String(nonce), deadline: new Date(Number(deadline) * 1000).toISOString(), leavesLeft: account.lms.left(), transaction: { to: account.address, data: call, value: '0' } }, 0)
+  } catch (e) { no(`the account could not be read or the call signed (${String(e?.shortMessage ?? e?.message ?? e).split('\n')[0].slice(0, 200)}).`) }
+}
 
 let chosenAccept = null
 let capBlocked = false
@@ -217,10 +282,17 @@ const roomMicro = () => (MAX_SPEND ? MAX_SPEND - spentMicroUSD - fetchSpent + mi
 
 const chargedIn = (ctx) => Number(BigInt(ctx?.chargedCumulativeAmount ?? 0))
 
+const thisCall = { deposit: 0, charged: 0 }
+const usdOf = (units) => {
+  const micro = Math.round(microUSDOf(units))
+  return `$${(micro / 1e6).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')} (${micro} micro-USD)`
+}
+
 const noteSigned = ({ paymentPayload, selectedRequirements }) => {
   const d = paymentPayload?.payload?.type === 'deposit' ? Number(paymentPayload.payload.deposit?.amount) : 0
   if (Number.isFinite(d) && d > 0) {
     depositBy.set(paymentPayload, d)
+    thisCall.deposit += d
     creditUnits += d
     notePaid(d)
   }
@@ -237,6 +309,7 @@ const unDeposit = (paymentPayload) => {
   const d = depositBy.get(paymentPayload)
   if (!d) return
   depositBy.delete(paymentPayload)
+  thisCall.deposit = Math.max(0, thisCall.deposit - d)
   creditUnits = Math.max(0, creditUnits - d)
   paidUnits = Math.max(0, paidUnits - d)
   spentMicroUSD = Math.max(0, spentMicroUSD - microUSDOf(d))
@@ -259,6 +332,7 @@ const noteBilled = (was, ctx) => {
     const rose = was ? charged - chargedIn(was) : charged
     mine = Math.max(0, Math.min(rose, signedUnits))
     signedUnits -= mine
+    thisCall.charged += mine
   } catch {}
   const drawn = Math.min(mine, creditUnits)
   creditUnits -= drawn
@@ -320,7 +394,7 @@ let sessions = null
 if (!KEYLESS && !cardSigner) {
   try {
     if (!SESSION_MODES.includes(SESSION_MODE)) throw new Error(`PASS_SESSION is ${SESSION_MODES.join(', ')}; it is set to ${SESSION_MODE}`)
-    sessions = makeSessions({ signer: account, pub, network: NETWORK, mode: SESSION_MODE, budget, log,
+    sessions = makeSessions({ signer: account, voucherSigner: voucherAccount, pub, network: NETWORK, mode: SESSION_MODE, budget, log,
       trust: sessionTrust({ chainId, escrows: setting('SESSION_ESCROW'), factories: setting('SESSION_FACTORY') }),
       depositMultiplier: depositPolicy.depositMultiplier, baseSalt: setting('SALT') ? saltOf(setting('SALT')) : null,
       relayUrl: setting('RELAY_URL') || undefined, relayFetch: bare, split: splitHint(setting('SESSION_SPLIT')), maxMicroUSD: MAX_SPEND })
@@ -438,6 +512,10 @@ const elsewhere = () => {
 
 if (has('--refund')) {
   const selfSend = has('--self-send')
+  if (selfSend && account.lms) {
+    process.stderr.write(`--self-send is refused: ${SELF_SEND} Nothing was asked.\n`)
+    process.exit(2)
+  }
   const named = flag('--channel')
   if (named !== null && !/^0x[0-9a-fA-F]{64}$/.test(named)) {
     process.stderr.write(`--channel takes a channel id, 0x and 64 hex digits; "${named}" is not one. Nothing was asked.\n`)
@@ -459,7 +537,12 @@ if (has('--refund')) {
   const sessionsLeft = left.some((a) => a.op !== 'session_closed')
   if (named) {
     const id = namedId
-    const signer = await voucherSigner(await storage.get(id).catch(() => undefined), id, chainId)
+    const held = await storage.get(id).catch(() => undefined)
+    if (account.lms && lmsVoucherOwned(held, id, chainId, account) === false) {
+      process.stderr.write(`${id} is not asked for: its voucher in ${stateDir} was not signed by the LMS key of ${account.address}, which cannot sign for it\n`)
+      process.exit(2)
+    }
+    const signer = account.lms ? null : await voucherSigner(held, id, chainId)
     if (signer && signer !== account.address.toLowerCase()) {
       process.stderr.write(`${id} is not asked for: its voucher in ${stateDir} was signed by ${signer}, and this key, ${account.address}, cannot sign for it\n`)
       process.exit(2)
@@ -497,7 +580,8 @@ if (has('--refund')) {
   const url = seller.refund ?? refundUrlBeside(UPSTREAM)
   log(`asking for the refund at ${url}`)
   let answer = await passRefund({ url, channelId, signer: account, payer: CARD_PAYER ? null : account, selfSend, relayUrl: setting('RELAY_URL') || undefined, maxMicroUSD: MAX_SPEND, budget, chainId, fetchFn: net, relayFetchFn: bare, log })
-  if (answer.op === 'refund_signed') {
+    .catch((e) => { if (!account.lms) throw e; return { op: 'refund_failed', code: 'lms_not_signed', why: String(e?.message ?? e) } })
+  if (answer.op === 'refund_signed' && !account.lms) {
     const wallet = createWalletClient({ account, chain, transport: http(setting('RPC_URL') ?? chain.rpcUrls.default.http[0]) })
     answer = await sendSignedRefund({ answer, account, pub, wallet, storage, channelId, log }).catch((e) => ({ ...answer, sent: false, why: `${answer.why ?? ''} Could not send it from here: ${e?.shortMessage ?? e?.message}`.trim() }))
   }
@@ -615,7 +699,7 @@ const probedFor = (name, args) => {
 const payFromProbe = async (name, args, required) => callPaid(name, args, await payments.createPaymentPayload(required))
 
 const noLine = (name) => {
-  const why = line.why ?? 'no line time could be had'
+  const why = line.buyWhy ?? line.why ?? 'no line time could be had'
   log(`${name}: PASS_LINE=on and no line could be had (${why}); a time tool is never paid per call under PASS_LINE=on`)
   return { isError: true, content: [{ type: 'text', text: JSON.stringify({
     error: 'pass_client_no_line', tool: name, why, msRemaining: Math.max(0, Math.round(line.msRemaining)),
@@ -625,16 +709,21 @@ const noLine = (name) => {
 const exitingAnswer = () => ({ isError: true, content: [{ type: 'text', text: JSON.stringify({
   error: 'pass_client_exiting', message: 'The Pass client is exiting: this call was not paid for or sent.' }) }] })
 
+const belowFloor = (body) => learnFloor(floor, body) || floor.micro > Number(body?.depositMicroUSD ?? Infinity)
+
+const atFloor = async (out, name, args) => {
+  if (codeOf(out) !== 'funding_requires_open_fee' || !belowFloor(bodyOf(out))) return out
+  log(`the seller's deposit floor is ${floor.micro} micro-USD: depositing that`)
+  return callFree(name, args)
+}
+
 const payNow = async (name, args) => {
   if (KEYLESS) return callFree(name, args)
   if (leaving) return exitingAnswer()
   if (coldStart) {
     coldStart = false
     const required = probedFor(name, args)
-    const out = required ? await payFromProbe(name, args, required) : await callFree(name, args)
-    if (codeOf(out) !== 'funding_requires_open_fee' || !learnFloor(floor, bodyOf(out))) return out
-    log(`the seller's deposit floor is ${floor.micro} micro-USD: depositing that`)
-    return callFree(name, args)
+    return atFloor(required ? await payFromProbe(name, args, required) : await callFree(name, args), name, args)
   }
   const buying = name === 'buy_time'
   if (buying && !seller.time) await tagOf('buy_time')
@@ -648,11 +737,7 @@ const payNow = async (name, args) => {
   }
   if (!terms) {
     const required = probedFor(name, args)
-    if (!required) return callFree(name, args)
-    const out = await payFromProbe(name, args, required)
-    if (codeOf(out) !== 'funding_requires_open_fee' || !learnFloor(floor, bodyOf(out))) return out
-    log(`the seller's deposit floor is ${floor.micro} micro-USD: depositing that`)
-    return callFree(name, args)
+    return atFloor(required ? await payFromProbe(name, args, required) : await callFree(name, args), name, args)
   }
   for (const attempt of [1, 2]) {
     try {
@@ -660,7 +745,7 @@ const payNow = async (name, args) => {
       const out = await callPaid(name, args, payload)
       const code = codeOf(out)
       if (code === 'funding_requires_open_fee') {
-        const raised = learnFloor(floor, bodyOf(out))
+        const raised = belowFloor(bodyOf(out))
         if (raised || !funding) {
           log(raised ? `the seller's deposit floor is ${floor.micro} micro-USD: depositing that` : 'the seller wants this deposit on the funding row')
           if (buying) terms = timeTerms(accepts, buyMicro)
@@ -707,7 +792,7 @@ const IDLE_MS = Number(setting('LINE_IDLE_MS') ?? 1000)
 const EXIT_WAIT_MS = Number(setting('EXIT_WAIT_MS') ?? 30_000)
 let leaving = false
 
-const line = { credential: null, channel: null, msRemaining: 0, readAt: 0, metering: false, opening: null, offTimer: null, buys: 0, riding: 0, calls: 0, keeper: null, slowestBuyMs: 0, slowestDepositMs: 0, depositNext: false, capped: false, release: null, why: null }
+const line = { credential: null, channel: null, msRemaining: 0, readAt: 0, metering: false, opening: null, offTimer: null, buys: 0, riding: 0, calls: 0, keeper: null, slowestBuyMs: 0, slowestDepositMs: 0, depositNext: false, capped: false, release: null, why: null, buyWhy: null }
 const meterReads = (ms) => { line.msRemaining = Number(ms); line.readAt = Date.now() }
 const margin = () => marginFor(AHEAD_MS, slowestFor({ plainMs: line.slowestBuyMs, depositMs: line.slowestDepositMs, depositNext: line.depositNext }))
 const rate = { lastCallAt: 0, run: 0 }
@@ -833,7 +918,9 @@ const buyTime = async (wantMs, enough = () => false, running = null) => {
     }
     moveLine()
   }
-  const buy = buyFor({ wantMs, time: seller.time, availableMicro: channelGuessed ? null : await available(), depositMultiplier: depositPolicy.depositMultiplier })
+  const room = roomMicro()
+  const fitsMs = Number.isFinite(room) ? Math.floor(room / seller.time.rateMicro) * seller.time.rateMs : wantMs
+  const buy = buyFor({ wantMs: Math.min(wantMs, fitsMs), time: seller.time, availableMicro: channelGuessed ? null : await available(), depositMultiplier: depositPolicy.depositMultiplier })
   let took = 0
   let carried = false
   let skipped = false
@@ -861,7 +948,7 @@ const buyTime = async (wantMs, enough = () => false, running = null) => {
   if (skipped) return true
   if (offChannel() && line.calls === 0) moveLine()
   const b = bodyOf(out)
-  if (out?.isError || !b) { line.why = `buy_time failed: ${codeOf(out) ?? reasonFrom(out) ?? 'no answer'}`; log(line.why); return false }
+  if (out?.isError || !b) { line.why = line.buyWhy = `buy_time failed: ${codeOf(out) ?? reasonFrom(out) ?? 'no answer'}`; log(line.why); return false }
   line.buys += 1
   if (carried) line.slowestDepositMs = Math.max(line.slowestDepositMs, took)
   else line.slowestBuyMs = Math.max(line.slowestBuyMs, took)
@@ -929,7 +1016,17 @@ const rideLine = async (name, args, needMs = 0) => {
     const fill = line.msRemaining < need ? want : need
     for (let buys = 0; !capReached && line.msRemaining < fill && buys < 3; buys++) {
       const had = line.msRemaining
-      if (!(await buyTime(Math.max(MIN_BUY_MS, want - had), () => line.msRemaining >= fill))) { if (had >= MIN_BUY_MS) break; return null }
+      const blocked = capBlocked
+      let bought = false
+      let stopped = null
+      try { bought = await buyTime(Math.max(MIN_BUY_MS, want - had), () => line.msRemaining >= fill) } catch (e) { stopped = e }
+      if (stopped && !(capBlocked && !blocked)) throw stopped
+      if (!bought) {
+        if (capBlocked && !blocked && line.msRemaining > 0) { capBlocked = blocked; line.capped = true; break }
+        if (stopped) throw stopped
+        if (had >= MIN_BUY_MS) break
+        return null
+      }
       if (line.msRemaining <= had) break
     }
     if (!line.credential) continue
@@ -1078,7 +1175,7 @@ const callWithin = async (name, args) => {
   }
   if (!timed || LINE_MODE === 'off') return payFirst(name, args)
   const worth = riding || fast
-  if (LINE_MODE === 'on') line.why = null
+  if (LINE_MODE === 'on') line.why = line.buyWhy = null
   const unopened = worth && LINE_MODE === 'on' && channelId && !channelGuessed && !line.credential ? !(await holdLine()) && !channelGuessed : false
   if (worth && (!channelId || channelGuessed) && LINE_MODE === 'on' && !(await holdLine())) {
     log(`${name} is sold by time: buying time first, so this call rides a line`)
@@ -1178,7 +1275,10 @@ if (has('--call')) {
   let failed = false
   for (let i = 0; i < times; i++) {
     try {
+      thisCall.deposit = 0
+      thisCall.charged = 0
       const out = await callTool(tool, args)
+      if (thisCall.charged > 0 || thisCall.deposit > 0) log(`paid: charged ${usdOf(thisCall.charged)}${thisCall.deposit > 0 ? `, deposit ${usdOf(thisCall.deposit)}, its unspent balance is refundable` : ''}`)
       const text = out?.content?.[0]?.text
       process.stdout.write((typeof text === 'string' ? text : JSON.stringify(out)) + '\n')
       if (out?.isError) failed = true

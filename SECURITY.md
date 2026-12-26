@@ -22,6 +22,18 @@ There is no bug bounty. We will credit you by name or handle if you want it.
 `toClientEvmSigner` from `viem` and `@x402/evm`. It signs x402 vouchers, channel deposits and MPP
 charges locally. It is never transmitted, logged, or written to disk by this code.
 
+With the experimental LMS payer (`PASS_ACCOUNT`) there is no private key; the secret is the LMS seed, `PASS_LMS_SEED` (and
+`PASS_VOUCHER_LMS_SEED` for a voucher account). It is read from the environment at startup, used to
+sign locally, and is never transmitted or logged. `--lms-new` prints a fresh seed to stdout once, and writes the key's tree
+(from which a signature is made) and its leaf counter under `~/.x402-mcp-bridge/lms/<key id>/` (or `PASS_LMS_STATE_DIR`), mode 0600, the
+counter flushed to disk before each signature is made, so a crash wastes a leaf and never reuses one. The directory holds
+no secret (the tree is public hashes); what matters is that it is the only record of which leaves the key has used. It is
+named for the key alone, so every seller and every client entry that uses the key shares one counter, and the client never
+creates it or restarts a counter: a missing directory or counter is a refusal. It must never be copied, restored from a
+backup or shared between machines: a leaf that signs two messages lets anyone forge
+a signature of the account. A software signer does not meet the hardware condition of NIST SP 800-208. The `LmsAccount` contract
+is not audited and is not deployed by ZEAM.
+
 The Pass client custodies nothing. Your funds sit as collateral in the upstream's settlement contract and
 are withdrawable by your signature alone, subject to that contract's withdraw delay.
 

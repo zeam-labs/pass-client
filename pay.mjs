@@ -1,7 +1,7 @@
 import { createPublicClient, createWalletClient, http as plainHttp, fallback, keccak256, toHex } from 'viem'
 import { passRefund, channelOnChain, withdrawable, rebaseChannel, sendSignedRefund, refundUrlBeside, refundUrlInTerms, readSeller, rememberRefundUrl, rememberPayingChannel, channelsElsewhere, hearingHttp, withGrant } from './refund.mjs'
 import { floorStrategy, learnFloor, unhurried, queue } from './client.mjs'
-import { setting, TAG } from './env.mjs'
+import { setting, lmsSetting, verifyReader, TAG } from './env.mjs'
 import { withAgent } from './agent.mjs'
 import { LINE_HEADER, LINE_GONE, lineUrlOf, lineUrlBeside, timeFromTerms, timeTerms, buyFor, MIN_BUY_MS, openLine, lineOp, marginFor, keepAhead } from './line.mjs'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -32,6 +32,9 @@ const USDC = new Set(['0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', '0x036cbd538
 const saltOf = (raw) => /^0x[0-9a-fA-F]{64}$/.test(String(raw).trim()) ? String(raw).trim() : keccak256(toHex(String(raw)))
 
 function wallet({ key, url, network, stateDir, depositMultiplier, asset, salt, rpcUrl, grant, maxMicroUSD, log }) {
+  if (lmsSetting('ACCOUNT') !== undefined && !key) {
+    throw new Error('prism(): PASS_ACCOUNT names an LMS account, and this library entry point pays by x402 batch-settlement only, which an LMS account cannot sign. Pass a key, or use the zeam-pass command, which pays an LMS account by MPP.')
+  }
   if (!key || !/^0x[0-9a-fA-F]{64}$/.test(key)) {
     throw new Error('prism(): key must be a 0x-prefixed 32-byte private key. It signs vouchers locally and is never sent anywhere.')
   }
@@ -41,7 +44,7 @@ function wallet({ key, url, network, stateDir, depositMultiplier, asset, salt, r
   if (!payChain) throw new Error(`prism(): unknown network ${network}`)
   const dir = stateDir ?? join(homedir(), '.x402-mcp-bridge', new URL(url).host, account.address.toLowerCase())
   mkdirSync(dir, { recursive: true })
-  const readers = [...(rpcUrl ? [rpcUrl] : []), ...(payChain.rpcUrls?.default?.http ?? []), new URL('/verify', url).toString()]
+  const readers = [...(rpcUrl ? [rpcUrl] : []), ...(payChain.rpcUrls?.default?.http ?? []), ...verifyReader(url)]
   const pub = createPublicClient({ chain: payChain, transport: fallback(readers.map((u) => plainHttp(u))) })
 
   const want = String(asset ?? '').toLowerCase()

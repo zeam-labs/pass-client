@@ -2,9 +2,20 @@ export const SETTINGS = ['PRIVATE_KEY', 'MCP_URL', 'UPSTREAM', 'NETWORK', 'ASSET
 
 export const TAG = '[zeam-pass]'
 
+// The LMS payer's settings (experimental). They are new, have no X402_ names, and are read here only.
+export const LMS_SETTINGS = ['ACCOUNT', 'LMS_SEED', 'LMS_ID', 'LMS_HEIGHT', 'VOUCHER_ACCOUNT', 'VOUCHER_LMS_SEED', 'VOUCHER_LMS_ID', 'VOUCHER_LMS_HEIGHT', 'LMS_STATE_DIR']
+
+export function lmsSetting(name, env = process.env) {
+  if (!LMS_SETTINGS.includes(name)) throw new Error(`no LMS setting named ${name}`)
+  const v = env[`PASS_${name}`]
+  return v === undefined || String(v).trim() === '' ? undefined : String(v).trim()
+}
+
 export const nameInForce = (name, env = process.env) =>
   env[`PASS_${name}`] === undefined && env[`X402_${name}`] !== undefined ? `X402_${name}` : `PASS_${name}`
 const said = new Set()
+
+export const verifyReader = (url) => /(^|\.)zeamprism\./.test(new URL(url).hostname) ? [new URL('/verify', url).toString()] : []
 
 export function setting(name, env = process.env, say = (m) => console.error(TAG, m)) {
   if (!SETTINGS.includes(name)) throw new Error(`no setting named ${name}`)

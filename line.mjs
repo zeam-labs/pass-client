@@ -129,7 +129,8 @@ export async function openLine({ url, channelId, signer, fetchFn = fetch }) {
   if (c.op !== 'challenge' || !c.nonce) return { ...c, op: 'line_failed', code: c.code ?? c.error ?? 'no_challenge' }
   const message = typeof c.sign === 'string' ? c.sign : lineMessage(id, c.nonce)
   if (message !== lineMessage(id, c.nonce)) return { op: 'line_failed', code: 'unexpected_challenge', why: `the seller asked to sign something other than the line text: ${JSON.stringify(message).slice(0, 120)}` }
-  const signature = await signer.signMessage({ message })
+  let signature
+  try { signature = await signer.signMessage({ message }) } catch (e) { return { op: 'line_failed', code: 'not_signed', why: String(e?.message ?? e) } }
   const o = await post(fetchFn, url, { op: 'prove', channelId: id, nonce: c.nonce, signature })
   if (o.op !== 'opened' || !o.credential) return { ...o, op: 'line_failed', code: o.code ?? o.error ?? 'not_opened' }
   return o

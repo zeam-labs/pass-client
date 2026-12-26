@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.2.0
+
+- With `PASS_LINE=on`, when `buy_time` is refused and the line then cannot open for want of a channel, `pass_client_no_line`'s `why` is the `buy_time` refusal that caused it, not the line's `unknown_channel`. In the audit of 2026-12-22, `why` named `unknown_channel` after a `buy_time` answered refused (403).
+- The chain-reader fallback `<seller origin>/verify` is added only for a ZEAM :: Prism seller, which serves it. For any other seller it answered 404 and is no longer asked (audit of 2026-12-22, the open Bridge reference seller). The README says the client reads the channel on the chain before the first payment.
+- A call refused with `funding_requires_open_fee` on a channel the client has no terms for (a drained channel's top-up) is signed again, once, at the seller's `neededMicroUSD`, as the README says. Before, when the seller's 402 had already taught the client the floor, the client returned the refusal and did not retry: in the audit of 2026-12-22, a top-up with `PASS_DEPOSIT_MULTIPLIER=3` deposited 80250 against a floor of 80313 and ended there.
+- The package carries code for an `LmsAccount`, a contract account on Base whose only signer is an LMS hash-based key (RFC 8554). The contract is not audited and is not deployed by ZEAM and is not for funding. With `PASS_PRIVATE_KEY` nothing changes.
+
+## 4.1.3
+
+- The README states the 2% refund fee, as the Bridge terms do. Before, it said 9.99%. Nothing the Pass client does changes.
+- The README says what `--refund` does on a channel this state directory recorded that holds nothing: it asks the seller, which answers `nothing_to_return`, and exits 0. Nothing the Pass client does changes.
+
 ## 4.1.2
 
 - At `PASS_MAX_SPEND` the Pass client stops buying, not calling, as the README says ("At `PASS_MAX_SPEND` it stops buying; the call ends when the line runs out"). A call of a time tool that can ride line time already bought goes out with the line credential; only when the line has no time left, and more would have to be bought, does it answer `x402_bridge_spend_cap_reached` (with `msRemaining`), without sending the call or signing anything, and let the line go. No deposit, top-up, `buy_time` or per-call payment is signed past the cap, and with `PASS_LINE=off` a call at the cap is refused as before. Before, reaching the cap let the line go and refused every further call: in the audit of 2026-11-04 (run 2026-11-04T17-53-58-437Z), with `PASS_LINE=on PASS_MAX_SPEND=1000`, `wait {"ms":300}` six times, calls 4 to 6 were refused and never sent while the line held 1576 ms, which came back only through a refund whose 2636 µUSD of gas the buyer paid.
